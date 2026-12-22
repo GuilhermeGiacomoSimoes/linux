@@ -3,8 +3,10 @@
  * f_midi2.c -- USB MIDI 2.0 class function driver
  */
 
+#include <linux/atomic.h>
 #include <linux/device.h>
 #include <linux/kernel.h>
+#include <linux/processor.h>
 #include <linux/module.h>
 #include <linux/slab.h>
 
@@ -111,6 +113,16 @@ enum {
 	MIDI_OP_MODE_MIDI2,	/* MIDI 2.0 (altset 1) is used */
 };
 
+/* Function lifecycle state used to synchronize ALSA triggers with teardown */
+enum f_midi2_state {
+	F_MIDI2_STATE_UNSET,		/* not configured/disabled */
+	F_MIDI2_STATE_ACTIVE,		/* idle, operations may start */
+	F_MIDI2_STATE_SET_ALT,		/* set_alt() in progress */
+	F_MIDI2_STATE_DISABLE,		/* disable() in progress */
+	F_MIDI2_STATE_UNBIND,		/* unbind() in progress */
+	F_MIDI2_STATE_TRANSMIT,		/* transmit callback in progress */
+};
+
 /* Resources for MIDI 2.0 Device */
 struct f_midi2 {
 	struct usb_function func;
@@ -135,6 +147,7 @@ struct f_midi2 {
 
 	int midi_if;			/* USB MIDI interface number */
 	int operation_mode;		/* current operation mode */
+	enum f_midi2_state state;	/* function lifecycle state */
 
 	spinlock_t queue_lock;
 
@@ -149,6 +162,32 @@ struct f_midi2 {
 };
 
 #define func_to_midi2(f)	container_of(f, struct f_midi2, func)
+
+static void f_midi2_release_busy_state(struct f_midi2 *midi2,
+				       enum f_midi2_state old_state)
+{
+	enum f_midi2_state old = old_state;
+
+	WARN_ON_ONCE(!try_cmpxchg(&midi2->state, &old,
+				  F_MIDI2_STATE_ACTIVE));
+}
+
+static bool f_midi2_claim_state(struct f_midi2 *midi2, enum f_midi2_state new_state)
+{
+	for (;;) {
+		enum f_midi2_state old = F_MIDI2_STATE_ACTIVE;
+
+		if (try_cmpxchg(&midi2->state, &old, new_state))
+			return true;
+
+		if (old == F_MIDI2_STATE_SET_ALT || old == F_MIDI2_STATE_TRANSMIT) {
+			cpu_relax();
+			continue;
+		}
+
+		return false;
+	}
+}
 
 /* convert from MIDI protocol number (1 or 2) to SNDRV_UMP_EP_INFO_PROTO_* */
 #define to_ump_protocol(v)	(((v) & 3) << 8)
@@ -750,10 +789,14 @@ static void process_ump_transmit(struct f_midi2_ep *ep)
 	if (!usb_ep->usb_ep->enabled)
 		return;
 
+	if (!f_midi2_claim_state(midi2, F_MIDI2_STATE_TRANSMIT))
+		return;
+
 	for (;;) {
 		req = get_empty_request(usb_ep);
 		if (!req)
 			break;
+
 		len = snd_ump_transmit(ep->ump, (u32 *)req->buf,
 				       midi2->info.req_buf_size);
 		if (len <= 0) {
@@ -765,6 +808,8 @@ static void process_ump_transmit(struct f_midi2_ep *ep)
 		if (queue_request_ep_in(req) < 0)
 			break;
 	}
+
+	f_midi2_release_busy_state(midi2, F_MIDI2_STATE_TRANSMIT);
 }
 
 /* Complete handler for UMP EP-in requests */
@@ -1018,6 +1063,9 @@ static void process_midi1_transmit(struct f_midi2 *midi2)
 	if (!usb_ep->usb_ep || !usb_ep->usb_ep->enabled)
 		return;
 
+	if (!f_midi2_claim_state(midi2, F_MIDI2_STATE_TRANSMIT))
+		return;
+
 	for (;;) {
 		if (!req) {
 			req = get_empty_request(usb_ep);
@@ -1050,6 +1098,8 @@ static void process_midi1_transmit(struct f_midi2 *midi2)
 		else
 			put_empty_request(req);
 	}
+
+	f_midi2_release_busy_state(midi2, F_MIDI2_STATE_TRANSMIT);
 }
 
 /* complete handler for MIDI1 EP-in requests */
@@ -1314,6 +1364,9 @@ static int f_midi2_set_alt(struct usb_function *fn, unsigned int intf,
 	if (midi2->operation_mode == op_mode)
 		return 0;
 
+	if (!f_midi2_claim_state(midi2, F_MIDI2_STATE_SET_ALT))
+		return -EBUSY;
+
 	midi2->operation_mode = op_mode;
 
 	if (op_mode != MIDI_OP_MODE_MIDI1)
@@ -1326,21 +1379,26 @@ static int f_midi2_set_alt(struct usb_function *fn, unsigned int intf,
 		}
 	}
 
-	if (op_mode == MIDI_OP_MODE_MIDI1)
-		return f_midi2_start_eps(&midi2->midi1_ep_in,
-					 &midi2->midi1_ep_out, fn);
-
-	if (op_mode == MIDI_OP_MODE_MIDI2) {
+	if (op_mode == MIDI_OP_MODE_MIDI1) {
+		err = f_midi2_start_eps(&midi2->midi1_ep_in,
+					&midi2->midi1_ep_out, fn);
+		if (err)
+			goto fail;
+	} else {
 		for (i = 0; i < midi2->num_eps; i++) {
 			ep = &midi2->midi2_eps[i];
 
 			err = f_midi2_start_eps(&ep->ep_in, &ep->ep_out, fn);
 			if (err)
-				return err;
+				goto fail;
 		}
 	}
 
+	f_midi2_release_busy_state(midi2, F_MIDI2_STATE_SET_ALT);
 	return 0;
+fail:
+	f_midi2_release_busy_state(midi2, F_MIDI2_STATE_SET_ALT);
+	return err;
 }
 
 /* gadget function get_alt callback */
@@ -1466,6 +1524,9 @@ static void f_midi2_disable(struct usb_function *fn)
 	int i;
 
 	midi2->operation_mode = MIDI_OP_MODE_UNSET;
+
+	if (!f_midi2_claim_state(midi2, F_MIDI2_STATE_DISABLE))
+		return;
 
 	f_midi2_usb_ep_disable(&midi2->midi1_ep_in);
 	f_midi2_usb_ep_disable(&midi2->midi1_ep_out);
@@ -1982,7 +2043,7 @@ static int f_midi2_bind(struct usb_configuration *c, struct usb_function *f)
 
 	midi2->gadget = cdev->gadget;
 	midi2->operation_mode = MIDI_OP_MODE_UNSET;
-
+	WRITE_ONCE(midi2->state, F_MIDI2_STATE_UNSET);
 	status = f_midi2_create_card(midi2);
 	if (status < 0)
 		goto fail_register;
@@ -2079,6 +2140,7 @@ static int f_midi2_bind(struct usb_configuration *c, struct usb_function *f)
 	f_midi2_free_usb_configs(&config);
 
 	mutex_unlock(&f_midi2_desc_mutex);
+	WRITE_ONCE(midi2->state, F_MIDI2_STATE_ACTIVE);
 	return 0;
 
 fail:
@@ -2097,6 +2159,9 @@ static void f_midi2_unbind(struct usb_configuration *c, struct usb_function *f)
 {
 	struct f_midi2 *midi2 = func_to_midi2(f);
 	int i;
+
+	if (!f_midi2_claim_state(midi2, F_MIDI2_STATE_UNBIND))
+		return;
 
 	f_midi2_free_card(midi2);
 
